@@ -20,10 +20,15 @@ def _default_art():
 
 def _unavailable_item(msg):
     """Return a single non-navigable explanatory item (avoids GetDirectory crash)."""
-    li = Listitem()
-    li.label = msg
-    li.art.icon = ICON
-    return [li]
+    return [
+        Listitem.from_dict(
+            **{
+                "label": msg,
+                "art": _default_art(),
+                "callback": lambda plugin: None,
+            }
+        )
+    ]
 
 
 # ------------------------------------------------------------------ root ---

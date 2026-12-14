@@ -3,7 +3,7 @@ from __future__ import unicode_literals
 
 # xbmc imports
 from xbmcaddon import Addon
-from xbmc import executebuiltin, log, LOGINFO
+from xbmc import executebuiltin
 from xbmcgui import Dialog, DialogProgress
 
 # codequick imports
@@ -12,15 +12,12 @@ from codequick.utils import keyboard
 from codequick.script import Settings
 from codequick.storage import PersistentDict
 import xbmc
-import time
 import xbmcplugin
 import xbmcgui
-import xbmcvfs
 import sys
 
 # add-on imports
 from resources.lib.utils import (
-    getTokenParams,
     getHeaders,
     isLoggedIn,
     login as ULogin,
@@ -28,11 +25,9 @@ from resources.lib.utils import (
     check_addon,
     sendOTPV2,
     get_local_ip,
-    getChannelHeaders,
     getSonyHeaders,
     getZeeHeaders,
     zeeCookie,
-    getChannelHeadersWithHost,
     quality_to_enum,
     _setup,
     kodi_rpc,
@@ -43,6 +38,7 @@ from resources.lib.utils import (
     getFeatured,
     cleanup_signals,
 )
+from resources.lib.reconnect import start_watchdog
 from resources.lib.constants import (
     GET_CHANNEL_URL,
     IMG_CATCHUP,
@@ -50,14 +46,13 @@ from resources.lib.constants import (
     IMG_CATCHUP_SHOWS,
     CATCHUP_SRC,
     M3U_SRC,
-    EPG_SRC,
     M3U_CHANNEL,
     IMG_CONFIG,
     EPG_PATH,
+    get_epg_src,
     ADDON,
     ADDON_ID,
 )
-from resources.lib.reconnect import watchdog
 
 # additional imports
 import urlquick
@@ -71,21 +66,53 @@ import requests
 import gzip
 import xml.etree.ElementTree as ET
 import os
-import json
-import threading
 
 # Root path of plugin
 
 monitor = Monitor()
 
 # Channel id groups used by the playback resolver.
-ZEE_RANGE = [
-    "5000", "5001", "5002", "5003", "5004", "5005", "5006", "5007", "5008", "5009",
-    "5010", "5011", "5012", "5013", "5014", "5015", "5016", "5017", "5018", "5019",
-    "5020", "5021", "5022", "5023", "5024", "5025", "5026",
-]
-DIRECT_IDS = ["154", "181", "182", "183", "289", "291", "471", "483"] + ZEE_RANGE
-ZEE_MAP = ["5016", "5017", "5023", "5024", "5025", "5026"]
+SONY_IDS = ["154", "181", "182", "183", "289", "291", "471", "483"]
+ZEE_IDS = ["50%02d" % n for n in range(27)]  # 5000 - 5026
+# Zee channels served from a hardcoded master playlist (id, host, zee channel id).
+ZEE_STREAMS = {
+    "5016": (
+        "https://z5ak-cmaflive.zee5.com/cmaf/live/2105525/ZeeAnmolCinemaELE/master.m3u8",
+        "z5ak-cmaflive.zee5.com",
+        "0-9-zeeanmolcinema",
+    ),
+    "5017": (
+        "https://z5ak-cmaflive.zee5.com/cmaf/live/2105527/ZeeActionELE/master.m3u8",
+        "z5ak-cmaflive.zee5.com",
+        "0-9-zeeaction",
+    ),
+    "5023": (
+        "https://z5ak-cmaflive.zee5.com/cmaf/live/2105261/ZEECHITRAMANDIRELE/master.m3u8",
+        "z5ak-cmaflive.zee5.com",
+        "0-9-394",
+    ),
+    "5024": (
+        "https://z5ak-cmaflive.zee5.com/cmaf/live/2105526/ZeeAnmolELE/master.m3u8",
+        "z5ak-cmaflive.zee5.com",
+        "0-9-zeeanmol",
+    ),
+    "5025": (
+        "https://z5live-cf.zee5.com/out/v1/ZEE5_Live_Channels/Zee-Ganga-Zee-Anmol-Cinema-2-SD/master/master.m3u8",
+        "z5live-cf.zee5.com",
+        "0-9-bigganga",
+    ),
+    "5026": (
+        "https://z5ak-cmaflive.zee5.com/cmaf/live/2105176/BigMagicELE/master.m3u8",
+        "z5ak-cmaflive.zee5.com",
+        "0-9-bigmagic_1786965389",
+    ),
+}
+# Jio channel ids that are aliased to another channel when calling geturl.
+SONY_ALIAS = {"154": "471", "471": "471"}
+# Channels resolved without going through the codequick listitem path.
+DIRECT_IDS = SONY_IDS + ZEE_IDS
+# Subset of DIRECT_IDS started straight through xbmc.Player() (legacy behaviour).
+DIRECT_PLAY_IDS = ["154", "289", "291"] + [c for c in ZEE_IDS if int(c) > 5000]
 
 
 @Route.register
@@ -124,14 +151,15 @@ def show_featured(plugin, id=None):
             if int(each.get("id", 0)) == int(id):
                 data = each.get("data", [])
                 for child in data:
+                    poster = child.get("episodePoster") or ""
+                    logo = child.get("logoUrl") or ""
                     info_dict = {
                         "art": {
-                            "thumb": IMG_CATCHUP_SHOWS + child.get("episodePoster", ""),
-                            "icon": IMG_CATCHUP_SHOWS + child.get("episodePoster", ""),
-                            "fanart": IMG_CATCHUP_SHOWS
-                            + child.get("episodePoster", ""),
-                            "clearart": IMG_CATCHUP + child.get("logoUrl", ""),
-                            "clearlogo": IMG_CATCHUP + child.get("logoUrl", ""),
+                            "thumb": IMG_CATCHUP_SHOWS + poster,
+                            "icon": IMG_CATCHUP_SHOWS + poster,
+                            "fanart": IMG_CATCHUP_SHOWS + poster,
+                            "clearart": IMG_CATCHUP + logo,
+                            "clearlogo": IMG_CATCHUP + logo,
                         },
                         "info": {
                             "originaltitle": child.get("showname"),
@@ -142,9 +170,9 @@ def show_featured(plugin, id=None):
                             "episode": 0
                             if child.get("episode_num") == -1
                             else child.get("episode_num"),
-                            "cast": child.get("starCast", "").split(", "),
+                            "cast": (child.get("starCast") or "").split(", "),
                             "director": child.get("director"),
-                            "duration": child.get("duration") * 60,
+                            "duration": (child.get("duration") or 0) * 60,
                             "tag": child.get("keywords"),
                             "mediatype": "movie"
                             if child.get("channel_category_name") == "Movies"
@@ -153,7 +181,8 @@ def show_featured(plugin, id=None):
                     }
                     if child.get("showStatus") == "Now":
                         info_dict["label"] = info_dict["info"]["title"] = (
-                            child.get("showname", "") + " [COLOR red] [ LIVE ] [/COLOR]"
+                            (child.get("showname") or "")
+                            + " [COLOR red] [ LIVE ] [/COLOR]"
                         )
                         info_dict["callback"] = play
                         info_dict["params"] = {"channel_id": child.get("channel_id")}
@@ -166,8 +195,8 @@ def show_featured(plugin, id=None):
                         ).strftime(
                             " %I:%M %p ]   %a"
                         )
-                        info_dict["label"] = info_dict["info"]["title"] = child.get(
-                            "showname", ""
+                        info_dict["label"] = info_dict["info"]["title"] = (
+                            child.get("showname") or ""
                         ) + (" [COLOR green]%s[/COLOR]" % timetext)
                         info_dict["callback"] = ""
                         yield Listitem.from_dict(**info_dict)
@@ -179,13 +208,13 @@ def show_featured(plugin, id=None):
                         ).strftime(
                             " %I:%M %p ]   %a"
                         )
-                        info_dict["label"] = info_dict["info"]["title"] = child.get(
-                            "showname", ""
+                        info_dict["label"] = info_dict["info"]["title"] = (
+                            child.get("showname") or ""
                         ) + (" [COLOR yellow]%s[/COLOR]" % timetext)
                         info_dict["callback"] = play
                         info_dict["params"] = {
                             "channel_id": child.get("channel_id"),
-                            "showtime": child.get("showtime", "").replace(":", ""),
+                            "showtime": (child.get("showtime") or "").replace(":", ""),
                             "srno": datetime.fromtimestamp(
                                 int(child.get("startEpoch", 0) * 0.001)
                             ).strftime("%Y%m%d"),
@@ -199,16 +228,15 @@ def show_featured(plugin, id=None):
                         }
                         yield Listitem.from_dict(**info_dict)
         else:
+            first = (each.get("data") or [{}])[0] or {}
+            poster = first.get("episodePoster") or ""
             yield Listitem.from_dict(
                 **{
                     "label": each.get("name"),
                     "art": {
-                        "thumb": IMG_CATCHUP_SHOWS
-                        + each.get("data", [{}])[0].get("episodePoster"),
-                        "icon": IMG_CATCHUP_SHOWS
-                        + each.get("data", [{}])[0].get("episodePoster"),
-                        "fanart": IMG_CATCHUP_SHOWS
-                        + each.get("data", [{}])[0].get("episodePoster"),
+                        "thumb": IMG_CATCHUP_SHOWS + poster,
+                        "icon": IMG_CATCHUP_SHOWS + poster,
+                        "fanart": IMG_CATCHUP_SHOWS + poster,
                     },
                     "callback": Route.ref("/resources/lib/main:show_featured"),
                     "params": {"id": each.get("id")},
@@ -219,9 +247,9 @@ def show_featured(plugin, id=None):
 # Shows Filter options
 @Route.register
 def show_listby(plugin, by):
-    dictionary = getCachedDictionary()
-    GENRE_MAP = dictionary.get("channelCategoryMapping")
-    LANG_MAP = dictionary.get("languageIdMapping")
+    dictionary = getCachedDictionary() or {}
+    GENRE_MAP = dictionary.get("channelCategoryMapping", {})
+    LANG_MAP = dictionary.get("languageIdMapping", {})
     langValues = list(LANG_MAP.values())
     langValues.append("Extra")
     CONFIG = {
@@ -248,9 +276,9 @@ def is_lang_allowed(langId, langMap):
         return Settings.get_boolean("Extra")
 
 
-def is_genre_allowed(id, map):
-    if id in map.keys():
-        return Settings.get_boolean(map[id])
+def is_genre_allowed(channel_id, genre_map):
+    if channel_id in genre_map:
+        return Settings.get_boolean(genre_map[channel_id])
     else:
         return False
 
@@ -272,17 +300,17 @@ def isPlayAbleGenre(each, GENRE_MAP):
 
 @Route.register
 def show_category(plugin, categoryOrLang, by):
-    resp = getCachedChannels()
-    dictionary = getCachedDictionary()
-    GENRE_MAP = dictionary.get("channelCategoryMapping")
-    LANG_MAP = dictionary.get("languageIdMapping")
+    resp = getCachedChannels() or []
+    dictionary = getCachedDictionary() or {}
+    GENRE_MAP = dictionary.get("channelCategoryMapping", {})
+    LANG_MAP = dictionary.get("languageIdMapping", {})
 
     def fltr(x):
         fby = by.lower()[:-1]
         if fby == "genre":
-            return GENRE_MAP[
+            return GENRE_MAP.get(
                 str(x.get("channelCategoryId"))
-            ] == categoryOrLang and isPlayAbleLang(x, LANG_MAP)
+            ) == categoryOrLang and isPlayAbleLang(x, LANG_MAP)
         else:
             if categoryOrLang == "Extra":
                 return str(
@@ -291,9 +319,11 @@ def show_category(plugin, categoryOrLang, by):
             else:
                 if str(x.get("channelLanguageId")) not in LANG_MAP.keys():
                     return False
-                return LANG_MAP[
-                    str(x.get("channelLanguageId"))
-                ] == categoryOrLang and isPlayAbleGenre(x, GENRE_MAP)
+                return (
+                    LANG_MAP.get(str(x.get("channelLanguageId")))
+                    == categoryOrLang
+                    and isPlayAbleGenre(x, GENRE_MAP)
+                )
 
     try:
         flist = list(filter(fltr, resp))
@@ -307,20 +337,22 @@ def show_category(plugin, categoryOrLang, by):
             )
         else:
             for each in flist:
+                logo = each.get("logoUrl") or ""
+                name = each.get("channel_name") or ""
                 if Settings.get_boolean("number_toggle"):
-                    channel_number = int(each.get("channel_order")) + 1
-                    channel_name = str(channel_number) + " " + each.get("channel_name")
+                    channel_number = int(each.get("channel_order") or 0) + 1
+                    channel_name = str(channel_number) + " " + name
                 else:
-                    channel_name = each.get("channel_name")
+                    channel_name = name
                 litm = Listitem.from_dict(
                     **{
                         "label": channel_name,
                         "art": {
-                            "thumb": IMG_CATCHUP + each.get("logoUrl"),
-                            "icon": IMG_CATCHUP + each.get("logoUrl"),
-                            "fanart": IMG_CATCHUP + each.get("logoUrl"),
-                            "clearlogo": IMG_CATCHUP + each.get("logoUrl"),
-                            "clearart": IMG_CATCHUP + each.get("logoUrl"),
+                            "thumb": IMG_CATCHUP + logo,
+                            "icon": IMG_CATCHUP + logo,
+                            "fanart": IMG_CATCHUP + logo,
+                            "clearlogo": IMG_CATCHUP + logo,
+                            "clearart": IMG_CATCHUP + logo,
                         },
                         "callback": play,
                         "params": {"channel_id": each.get("channel_id")},
@@ -332,7 +364,7 @@ def show_category(plugin, categoryOrLang, by):
                     )
                 yield litm
     except Exception as e:
-        Script.notify("Error", e)
+        Script.notify("Error", str(e))
         monitor.waitForAbort(1)
         return False
 
@@ -345,49 +377,55 @@ def show_epg(plugin, day, channel_id):
     resp = urlquick.get(
         CATCHUP_SRC.format(day, channel_id), max_age=-1
     ).json()
-    epg = sorted(resp["epg"], key=lambda show: show["startEpoch"], reverse=False)
+    epg = sorted(resp.get("epg", []), key=lambda show: show.get("startEpoch", 0))
     livetext = "[COLOR red] [ LIVE ] [/COLOR]"
     for each in epg:
         current_epoch = int(time() * 1000)
-        if not each["stbCatchupAvailable"] or each["startEpoch"] > current_epoch:
+        start_epoch = each.get("startEpoch", 0)
+        end_epoch = each.get("endEpoch", 0)
+        if not each.get("stbCatchupAvailable") or start_epoch > current_epoch:
             continue
-        islive = each["startEpoch"] < current_epoch and each["endEpoch"] > current_epoch
+        islive = start_epoch < current_epoch and end_epoch > current_epoch
         showtime = (
             "   " + livetext
             if islive
-            else datetime.fromtimestamp(int(each["startEpoch"] * 0.001)).strftime(
+            else datetime.fromtimestamp(int(start_epoch * 0.001)).strftime(
                 "    [ %I:%M %p -"
             )
-            + datetime.fromtimestamp(int(each["endEpoch"] * 0.001)).strftime(
+            + datetime.fromtimestamp(int(end_epoch * 0.001)).strftime(
                 " %I:%M %p ]   %a"
             )
         )
+        showname = each.get("showname") or ""
+        poster = each.get("episodePoster") or ""
         yield Listitem.from_dict(
             **{
-                "label": each["showname"] + showtime,
+                "label": showname + showtime,
                 "art": {
-                    "thumb": IMG_CATCHUP_SHOWS + each["episodePoster"],
-                    "icon": IMG_CATCHUP_SHOWS + each["episodePoster"],
-                    "fanart": IMG_CATCHUP_SHOWS + each["episodePoster"],
+                    "thumb": IMG_CATCHUP_SHOWS + poster,
+                    "icon": IMG_CATCHUP_SHOWS + poster,
+                    "fanart": IMG_CATCHUP_SHOWS + poster,
                 },
                 "callback": play,
                 "info": {
-                    "title": each["showname"] + showtime,
-                    "originaltitle": each["showname"],
-                    "tvshowtitle": each["showname"],
-                    "genre": each["showGenre"],
-                    "plot": each["description"],
+                    "title": showname + showtime,
+                    "originaltitle": showname,
+                    "tvshowtitle": showname,
+                    "genre": each.get("showGenre"),
+                    "plot": each.get("description"),
                     "episodeguide": each.get("episode_desc"),
-                    "episode": 0 if each["episode_num"] == -1 else each["episode_num"],
-                    "cast": each["starCast"].split(", "),
-                    "director": each["director"],
-                    "duration": each["duration"] * 60,
-                    "tag": each["keywords"],
+                    "episode": 0
+                    if each.get("episode_num") == -1
+                    else each.get("episode_num"),
+                    "cast": (each.get("starCast") or "").split(", "),
+                    "director": each.get("director"),
+                    "duration": (each.get("duration") or 0) * 60,
+                    "tag": each.get("keywords"),
                     "mediatype": "episode",
                 },
                 "params": {
                     "channel_id": each.get("channel_id"),
-                    "showtime": each.get("showtime", "").replace(":", ""),
+                    "showtime": (each.get("showtime") or "").replace(":", ""),
                     "srno": datetime.fromtimestamp(
                         int(each.get("startEpoch", 0) * 0.001)
                     ).strftime("%Y%m%d"),
@@ -421,11 +459,10 @@ def _resolve_stream(channel_id, showtime=None, srno=None, programId=None, begin=
     """Build and return a normalized stream info dict for a channel.
 
     This mirrors the URL/header construction previously done inline in play()
-    so that the stall-recovery watchdog can re-resolve a fresh stream (with a
-    fresh __hdnea__ token) on demand.
+    so the resolution logic lives in a single, reusable place.
     """
-    sony_headers = getSonyHeaders()
     try:
+        sony_headers = getSonyHeaders()
         rjson = {"channel_id": int(channel_id), "stream_type": "Seek"}
         isCatchup = False
         if showtime and srno:
@@ -444,31 +481,11 @@ def _resolve_stream(channel_id, showtime=None, srno=None, programId=None, begin=
         headers["channelid"] = str(channel_id)
         headers["srno"] = str(uuid4()) if "srno" not in rjson else rjson["srno"]
 
-        zee_channels = {
-            "5016": "https://z5ak-cmaflive.zee5.com/cmaf/live/2105525/ZeeAnmolCinemaELE/master.m3u8",
-            "5017": "https://z5ak-cmaflive.zee5.com/cmaf/live/2105527/ZeeActionELE/master.m3u8",
-            "5023": "https://z5ak-cmaflive.zee5.com/cmaf/live/2105261/ZEECHITRAMANDIRELE/master.m3u8",
-            "5024": "https://z5ak-cmaflive.zee5.com/cmaf/live/2105526/ZeeAnmolELE/master.m3u8",
-            "5025": "https://z5live-cf.zee5.com/out/v1/ZEE5_Live_Channels/Zee-Ganga-Zee-Anmol-Cinema-2-SD/master/master.m3u8",
-            "5026": "https://z5ak-cmaflive.zee5.com/cmaf/live/2105176/BigMagicELE/master.m3u8",
-        }
-
-        host_map = {
-            "5016": "z5ak-cmaflive.zee5.com",
-            "5017": "z5ak-cmaflive.zee5.com",
-            "5023": "z5ak-cmaflive.zee5.com",
-            "5024": "z5ak-cmaflive.zee5.com",
-            "5025": "z5live-cf.zee5.com",
-            "5026": "z5ak-cmaflive.zee5.com",
-        }
-        zee_id_map = {
-            "5016": "0-9-zeeanmolcinema",
-            "5017": "0-9-zeeaction",
-            "5023": "0-9-394",
-            "5024": "0-9-zeeanmol",
-            "5025": "0-9-bigganga",
-            "5026": "0-9-bigmagic_1786965389",
-        }
+        def _stream_url(payload):
+            """Extract the stream url from a geturl response (None safe)."""
+            if not isinstance(payload, dict):
+                return ""
+            return payload.get("result") or ""
 
         resp = None
         url = None
@@ -478,15 +495,13 @@ def _resolve_stream(channel_id, showtime=None, srno=None, programId=None, begin=
         uriToUse = None
 
         if channel_id in DIRECT_IDS:
-            if channel_id in zee_channels:
-                zee_channelid = zee_id_map.get(channel_id)
-                host = host_map.get(channel_id)
+            if channel_id in ZEE_STREAMS:
+                base_url, host, zee_channelid = ZEE_STREAMS[channel_id]
                 cook = zeeCookie(zee_channelid)
                 if not cook:
                     Script.notify("Zee Error", "Failed to get Zee channel cookie")
                     return None
                 headerszee = getZeeHeaders(host)
-                base_url = zee_channels[channel_id]
                 onlyUrl = url = "{0}{1}".format(base_url, cook)
                 cookie = url.split("?")[1] if "?hdntl=" in url else ""
                 uriToUse = onlyUrl
@@ -498,7 +513,7 @@ def _resolve_stream(channel_id, showtime=None, srno=None, programId=None, begin=
                 if "user-agent" not in sony_headers:
                     Script.notify("Error", "'user-agent' missing in Sony headers")
                     return None
-                chan = "471" if channel_id in ["154", "471"] else str(channel_id)
+                chan = SONY_ALIAS.get(channel_id, str(channel_id))
                 res = urlquick.post(
                     "https://jiotvapi.media.jio.com/playback/apis/v1/geturl?langId=6",
                     data="stream_type=Seek&channel_id={0}".format(chan),
@@ -506,15 +521,12 @@ def _resolve_stream(channel_id, showtime=None, srno=None, programId=None, begin=
                     headers=sony_headers,
                     max_age=-1,
                 )
-                sonyheaders = sony_headers
-                sonyheaders["cookie"] = "__hdnea__" + res.json().get("result", "").split("__hdnea__")[-1]
-                sonyheaders.setdefault("user-agent", "jiotv")
-                sonyheaders = {k: str(v) for k, v in sonyheaders.items() if v}
                 resp = res.json()
-                onlyUrl = resp.get("result", "").split("?")[0].split("/")[-1]
-                cookie = "__hdnea__" + resp.get("result", "").split("__hdnea__")[-1]
+                result = _stream_url(resp)
+                onlyUrl = result.split("?")[0].split("/")[-1]
+                cookie = "__hdnea__" + result.split("__hdnea__")[-1]
                 headers["cookie"] = cookie
-                uriToUse = resp.get("result", "")
+                uriToUse = result
         else:
             chan = str(channel_id)
             res = urlquick.post(
@@ -525,10 +537,21 @@ def _resolve_stream(channel_id, showtime=None, srno=None, programId=None, begin=
                 max_age=-1,
             )
             resp = res.json()
-            onlyUrl = resp.get("result", "").split("?")[0].split("/")[-1]
-            cookie = "__hdnea__" + resp.get("result", "").split("__hdnea__")[-1]
+            result = _stream_url(resp)
+            onlyUrl = result.split("?")[0].split("/")[-1]
+            cookie = "__hdnea__" + result.split("__hdnea__")[-1]
             headers["cookie"] = cookie
-            uriToUse = resp.get("result", "")
+            uriToUse = result
+
+        if not uriToUse:
+            Script.notify(
+                "Stream Error", "No stream returned for channel %s" % channel_id
+            )
+            Script.log(
+                "RESOLVER: empty stream url for channel %s" % channel_id,
+                lvl=Script.ERROR,
+            )
+            return None
 
         art = {
             "thumb": IMG_CATCHUP + onlyUrl.replace(".m3u8", ".png"),
@@ -536,10 +559,6 @@ def _resolve_stream(channel_id, showtime=None, srno=None, programId=None, begin=
         }
 
         qltyopt = Settings.get_string("quality")
-        lowq_test = Settings.get_boolean("lowq")
-        if lowq_test:
-            qltyopt = "Lowest"
-            Script.log("WATCHDOG: LOW-Q TEST active, forcing lowest bitrate", lvl=Script.INFO)
         selectionType = "adaptive"
         isMpd = Settings.get_boolean("usempd") and bool(resp) and bool(resp.get("mpd", False))
         if isMpd:
@@ -549,7 +568,10 @@ def _resolve_stream(channel_id, showtime=None, srno=None, programId=None, begin=
                 Script.notify(
                     "Notice!", "Using the Experimental MPD URL", icon=Script.NOTIFY_INFO
                 )
-            uriToUse = resp.get("mpd", "").get("result", "")
+            mpd_info = resp.get("mpd") or {}
+            uriToUse = (
+                mpd_info.get("result", "") if isinstance(mpd_info, dict) else ""
+            )
         if qltyopt == "Ask-me":
             selectionType = "ask-quality"
         if qltyopt == "Manual":
@@ -561,7 +583,7 @@ def _resolve_stream(channel_id, showtime=None, srno=None, programId=None, begin=
                 "content-type": "application/vnd.apple.mpegurl",
                 "Accesstoken": sony_headers["Accesstoken"],
             }
-            if channel_id in ZEE_RANGE:
+            if channel_id in ZEE_STREAMS:
                 m3u8Res = urlquick.get(
                     uriToUse,
                     headers=headerszee,
@@ -586,7 +608,6 @@ def _resolve_stream(channel_id, showtime=None, srno=None, programId=None, begin=
                 quality = quality_to_enum(qltyopt, len(variant_m3u8.playlists))
                 tmpurl = variant_m3u8.playlists[quality].uri
                 if isCatchup:
-                    tmpurl = variant_m3u8.playlists[quality].uri
                     if "?" in tmpurl:
                         uriToUse = uriToUse.split("?")[0].replace(onlyUrl, tmpurl)
                     else:
@@ -600,7 +621,7 @@ def _resolve_stream(channel_id, showtime=None, srno=None, programId=None, begin=
         else:
             license_key = "|" + urlencode(headers) + "|R{SSM}|"
 
-        if channel_id in zee_channels:
+        if channel_id in ZEE_STREAMS:
             direct_headers = headerszee
         else:
             direct_headers = m3u8Headers
@@ -617,62 +638,17 @@ def _resolve_stream(channel_id, showtime=None, srno=None, programId=None, begin=
             "license_key": license_key,
         }
         Script.log(
-            "WATCHDOG: _resolve_stream OK channel=%s mode=%s url=%s"
+            "RESOLVER: _resolve_stream OK channel=%s mode=%s url=%s"
             % (channel_id, info["mode"], uriToUse),
             lvl=Script.DEBUG,
         )
         return info
     except Exception as e:
         Script.log(
-            "WATCHDOG: _resolve_stream FAILED for channel %s: %s" % (channel_id, e),
+            "RESOLVER: _resolve_stream FAILED for channel %s: %s" % (channel_id, e),
             lvl=Script.ERROR,
         )
         return None
-
-
-def _start_watchdog(channel_id, showtime=None, srno=None, programId=None, begin=None, end=None):
-    """Start the stall-recovery watchdog thread for the current playback session."""
-    try:
-        enable = Settings.get_boolean("reconnect")
-        if not enable:
-            Script.log(
-                "WATCHDOG: auto-recover disabled by settings; NOT starting watchdog",
-                lvl=Script.WARNING,
-            )
-            return
-        try:
-            attempts = int(Settings.get_string("reconnect_attempts"))
-        except Exception:
-            attempts = 3
-        try:
-            stall = int(Settings.get_string("reconnect_stall"))
-        except Exception:
-            stall = 8
-        if attempts < 1:
-            attempts = 1
-        if stall < 3:
-            stall = 3
-
-        def refresh():
-            return _resolve_stream(channel_id, showtime, srno, programId, begin, end)
-
-        t = threading.Thread(
-            target=watchdog,
-            args=(str(channel_id), refresh, attempts, stall, True),
-            name="JioTV-Watchdog",
-        )
-        t.setDaemon(True)
-        t.start()
-        Script.log(
-            "WATCHDOG: watchdog thread started for channel %s"
-            % channel_id,
-            lvl=Script.INFO,
-        )
-    except Exception as e:
-        Script.log(
-            "WATCHDOG: failed to start watchdog: %s" % e,
-            lvl=Script.ERROR,
-        )
 
 
 # Play live stream/ catchup according to params.
@@ -692,7 +668,15 @@ def play(
         if not info:
             return False
 
-        _start_watchdog(channel_id, showtime, srno, programId, begin, end)
+        # Minimal auto-reconnect: if playback dies on its own (expired
+        # stream token, dead stream, buffer failure), re-resolve a FRESH
+        # URL and restart it. User-initiated stops never reconnect.
+        start_watchdog(
+            channel_id,
+            lambda: _resolve_stream(
+                channel_id, showtime, srno, programId, begin, end
+            ),
+        )
 
         if info["mode"] == "direct":
             dialog = xbmcgui.DialogProgress()
@@ -710,17 +694,13 @@ def play(
                 listitem.setProperty("inputstream.adaptive.stream_headers", enc)
                 listitem.setProperty("inputstream.adaptive.manifest_headers", enc)
             listitem.setMimeType("application/vnd.apple.mpegurl")
+            listitem.setContentLookup(False)
             xbmcplugin.setResolvedUrl(
                 handle=int(sys.argv[1]), succeeded=True, listitem=listitem
             )
-            listitem.setContentLookup(False)
-            sony_channels = [
-                "154", "289", "291",
-                "5001", "5002", "5003", "5004", "5005", "5006", "5007", "5008", "5009",
-                "5010", "5011", "5012", "5013", "5014", "5015", "5016", "5017", "5018",
-                "5019", "5020", "5021", "5022", "5023", "5024", "5025", "5026",
-            ]
-            callback_value = info["url"] if channel_id in sony_channels else None
+            callback_value = (
+                info["url"] if channel_id in DIRECT_PLAY_IDS else None
+            )
             xbmc.Player().play(info["url"], listitem)
 
             # Return dummy ListItem to avoid error popup
@@ -752,7 +732,8 @@ def play(
                 }
             )
     except Exception as e:
-        Script.notify("headers - Error while playback , Check connection", e)
+        Script.log("Playback error: %s" % e, lvl=Script.ERROR)
+        Script.notify("Error while playback, check connection", str(e))
         return False
 
 
@@ -829,18 +810,20 @@ def logout(plugin):
 # M3u Generate `route`
 @Script.register
 def m3ugen(plugin, notify="yes"):
-    channels = getCachedChannels()
-    dictionary = getCachedDictionary()
-    GENRE_MAP = dictionary.get("channelCategoryMapping")
-    LANG_MAP = dictionary.get("languageIdMapping")
+    channels = getCachedChannels() or []
+    dictionary = getCachedDictionary() or {}
+    GENRE_MAP = dictionary.get("channelCategoryMapping", {})
+    LANG_MAP = dictionary.get("languageIdMapping", {})
 
-    m3ustr = '#EXTM3U x-tvg-url="%s"\n' % EPG_SRC
+    m3ustr = '#EXTM3U x-tvg-url="%s"\n' % get_epg_src()
 
     for i, channel in enumerate(channels):
         channel_id = int(channel.get("channel_id"))
-        
-        if 5000 <= channel_id <= 5022:
-            continue  # 💡 Skip ZEE range from default block, handle separately below
+
+        # Zee channels emitted from the hardcoded block further down; skip them
+        # here so they are not written to the playlist twice.
+        if str(channel_id) in ZEE_STREAMS:
+            continue
 
         if str(channel.get("channelLanguageId")) not in LANG_MAP.keys():
             lang = "Extra"
@@ -874,8 +857,8 @@ def m3ugen(plugin, notify="yes"):
             play_url=_play_url,
         )
 
-    # ✅ Hardcoded ZEE channels JSON (you can import or load from file as needed)
-    zee_channels = [
+    # Hardcoded Zee channels that are not part of the regular channel list
+    zee_playlist = [
             {"@id": "5016", "display-name": "Zee Anmol Cinema", "icon": {"@src": "https://akamaividz2.zee5.com/image/upload/w_396,h_224,c_scale,f_webp,q_auto:eco/resources/0-9-zeeanmol/cover/1920x77021724318"}},
             {"@id": "5017", "display-name": "Zee Action", "icon": {"@src": "https://akamaividz2.zee5.com/image/upload/w_396,h_224,c_scale,f_webp,q_auto:eco/resources/0-9-zeeaction/cover/1920x770126103899"}},
             {"@id": "5023", "display-name": "Zee Chitramandir", "icon": {"@src": "https://akamaividz2.zee5.com/image/upload/w_1755,h_987,c_scale,f_webp,q_auto:eco/resources/0-9-394/list_clean/1920x1080liste8fe4dcfd539403d973018b5d3e16309.png"}},
@@ -885,7 +868,7 @@ def m3ugen(plugin, notify="yes"):
 
     ]
 
-    for zee in zee_channels:
+    for zee in zee_playlist:
         cid = zee["@id"]
         name = zee["display-name"]
         logo = zee["icon"]["@src"]
@@ -909,68 +892,49 @@ def epg_setup(plugin):
     Script.notify("Please wait", "Epg setup in progress")
     pDialog = DialogProgress()
     pDialog.create("Epg setup in progress")
-    # Download EPG XML file
-    url = Settings.get_string("epgurl")
-    if not url or (len(url) < 5):
-        url = "https://kiranreddyrebel.github.io/epg.xml.gz"
-    payload = {}
-    headers = {}
-    response = requests.request("GET", url, headers=headers, data=payload)
-    # source_tree = ET.parse(CHANNELS_XML)
-    # source_root = source_tree.getroot()
-    with open(EPG_PATH, "wb") as f:
-        f.write(response.content)
-        # for chunk in response.iter_content(chunk_size=1024):
-        #     if chunk:
-        #         f.write(chunk)
-    # Extract and parse the XML file
-    pDialog.update(20)
-    with gzip.open(EPG_PATH, "rb") as f:
-        data = f.read()
-        xml_content = data.decode("utf-8")
-        root = ET.fromstring(xml_content)
-    # Modify all the programs in the EPG
-    # programs = root.findall('./programme')
-    pDialog.update(30)
-    # for channel in root.iterfind("channel"):
-    #     root.remove(channel)
-    pDialog.update(35)
-    # Example: Modify the program and add catchupid
-    # for channel in source_root.iterfind('channel'):
-    #     new_channel = ET.Element(channel.tag, channel.attrib)
-    #     for child in channel:
-    #         new_child = ET.Element(child.tag, child.attrib)
-    #         new_child.text = child.text
-    #         new_channel.append(new_child)
-    #     root.append(new_channel)
-    pDialog.update(45)
-    for program in root.iterfind(".//programme"):
-        # Example: Modify the program and add catchupid
-        icon = program.find("icon")
-        icon_src = icon.get("src")
-        jpg_name = icon_src.rsplit("/", 1)[-1]
-        catchup_id = os.path.splitext(jpg_name)[0]
-        program.set("catchup-id", catchup_id)
-        title = program.find("title")
-        title.text = title.text.strip()
-    pDialog.update(60)
-    # create the XML declaration and add it to the top of the file
-    xml_declaration = '<?xml version="1.0" encoding="UTF-8"?>\n'
-
-    # create the doctype declaration
-    doctype_declaration = '<!DOCTYPE tv SYSTEM "xmltv.dtd">\n'
-    full_xml_bytes = (
-        xml_declaration.encode("UTF-8")
-        + doctype_declaration.encode("UTF-8")
-        + ET.tostring(root, encoding="UTF-8")
-    )
-    gzip_bytes = gzip.compress(full_xml_bytes)
-    pDialog.update(80)
-    with open(EPG_PATH, "wb") as f:
-        f.write(gzip_bytes)
-    pDialog.update(100)
-    pDialog.close()
-    Script.notify("JioTV", "Epg generated")
+    try:
+        # Download EPG XML file
+        url = get_epg_src()
+        response = requests.get(url, timeout=30)
+        response.raise_for_status()
+        with open(EPG_PATH, "wb") as f:
+            f.write(response.content)
+        # Extract and parse the XML file
+        pDialog.update(20)
+        with gzip.open(EPG_PATH, "rb") as f:
+            data = f.read()
+            xml_content = data.decode("utf-8")
+            root = ET.fromstring(xml_content)
+        pDialog.update(45)
+        for program in root.iterfind(".//programme"):
+            icon = program.find("icon")
+            icon_src = icon.get("src") if icon is not None else None
+            if icon_src:
+                jpg_name = icon_src.rsplit("/", 1)[-1]
+                catchup_id = os.path.splitext(jpg_name)[0]
+                program.set("catchup-id", catchup_id)
+            title = program.find("title")
+            if title is not None and title.text:
+                title.text = title.text.strip()
+        pDialog.update(60)
+        xml_declaration = '<?xml version="1.0" encoding="UTF-8"?>\n'
+        doctype_declaration = '<!DOCTYPE tv SYSTEM "xmltv.dtd">\n'
+        full_xml_bytes = (
+            xml_declaration.encode("UTF-8")
+            + doctype_declaration.encode("UTF-8")
+            + ET.tostring(root, encoding="UTF-8")
+        )
+        gzip_bytes = gzip.compress(full_xml_bytes)
+        pDialog.update(80)
+        with open(EPG_PATH, "wb") as f:
+            f.write(gzip_bytes)
+        pDialog.update(100)
+        Script.notify("JioTV", "Epg generated")
+    except Exception as e:
+        Script.log("EPG setup failed: %s" % e, lvl=Script.ERROR)
+        Script.notify("EPG setup failed", str(e))
+    finally:
+        pDialog.close()
 
 
 # PVR Setup `route` to access from Settings
@@ -987,13 +951,13 @@ def pvrsetup(plugin):
         set_setting("m3uPathType", "0")
         set_setting("m3uPath", M3U_SRC)
         set_setting("epgPathType", "1")
-        set_setting("epgUrl", EPG_SRC)
+        set_setting("epgUrl", get_epg_src())
         set_setting("epgCache", "false")
         set_setting("useInputstreamAdaptiveforHls", "true")
         set_setting("catchupEnabled", "true")
         set_setting("catchupWatchEpgBeginBufferMins", "0")
         set_setting("catchupWatchEpgEndBufferMins", "0")
-    _setup(M3U_SRC, EPG_SRC)
+    _setup(M3U_SRC, get_epg_src())
 
 
 # Cache cleanup
@@ -1003,40 +967,3 @@ def cleanup(plugin):
     cleanLocalCache()
     cleanup_signals()
     Script.notify("Cache Cleaned", "")
-
-
-# Upload Kodi log to a paste service for remote debugging
-@Script.register
-def uploadlog(plugin):
-    try:
-        log_path = xbmcvfs.translatePath("special://logpath/kodi.log")
-        if not xbmcvfs.exists(log_path):
-            Script.notify("Upload Log", "kodi.log not found")
-            return
-        content = ""
-        with xbmcvfs.File(log_path, "r") as f:
-            content = f.read()
-        if not content:
-            Script.notify("Upload Log", "log is empty")
-            return
-        Script.notify("Upload Log", "Uploading kodi.log...")
-        resp = requests.post(
-            "https://paste.rs",
-            data=content.encode("utf-8"),
-            headers={"Content-Type": "text/plain"},
-            timeout=60,
-        )
-        url = resp.text.strip()
-        if not url.startswith("http"):
-            Script.notify("Upload Log", "Upload failed: %s" % resp.status_code)
-            return
-        Script.log("UPLOADLOG: shared log at %s" % url, lvl=Script.INFO)
-        Dialog().textviewer("JioTV - Log shared", "Share this link:\n\n%s\n\n" % url)
-        try:
-            xbmc.executebuiltin("Clipboard(%s)" % url)
-        except Exception:
-            pass
-        Script.notify("Upload Log", "Log URL copied")
-    except Exception as e:
-        Script.log("UPLOADLOG: error: %s" % e, lvl=Script.ERROR)
-        Script.notify("Upload Log", "Error: %s" % e)

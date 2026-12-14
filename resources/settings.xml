@@ -43,27 +43,7 @@
 						<close>true</close>
 					</control>
 				</setting>
-				<setting help="" id="uploadlog" label="33054" type="action">
-					<level>0</level>
-					<data>RunPlugin(plugin://plugin.video.jiotv/resources/lib/main/uploadlog/)</data>
-					<constraints>
-						<allowempty>true</allowempty>
-					</constraints>
-					<control format="action" type="button">
-						<close>true</close>
-					</control>
-				</setting>
 				<setting help="" id="m3ugen" label="33004" type="boolean">
-					<level>0</level>
-					<default>false</default>
-					<control type="toggle"></control>
-				</setting>
-				<setting help="" id="channelsrc" label="33005" type="boolean">
-					<level>0</level>
-					<default>false</default>
-					<control type="toggle"></control>
-				</setting>
-				<setting help="" id="enablehost" label="33049" type="boolean">
 					<level>0</level>
 					<default>false</default>
 					<control type="toggle"></control>
@@ -80,42 +60,6 @@
 					<dependencies>
 						<dependency setting="usempd" type="enable">true</dependency>
 					</dependencies>
-				</setting>
-				<setting help="" id="reconnect" label="33050" type="boolean">
-					<level>0</level>
-					<default>true</default>
-					<control type="toggle"></control>
-				</setting>
-				<setting help="" id="reconnect_attempts" label="33051" type="integer">
-					<level>0</level>
-					<default>3</default>
-					<constraints>
-						<minimum>1</minimum>
-						<step>1</step>
-						<maximum>10</maximum>
-					</constraints>
-					<control type="spinner" format="integer" />
-					<dependencies>
-						<dependency setting="reconnect" type="enable">true</dependency>
-					</dependencies>
-				</setting>
-				<setting help="" id="reconnect_stall" label="33052" type="integer">
-					<level>0</level>
-					<default>8</default>
-					<constraints>
-						<minimum>3</minimum>
-						<step>1</step>
-						<maximum>30</maximum>
-					</constraints>
-					<control type="spinner" format="integer" />
-					<dependencies>
-						<dependency setting="reconnect" type="enable">true</dependency>
-					</dependencies>
-				</setting>
-				<setting help="" id="lowq" label="33053" type="boolean">
-					<level>0</level>
-					<default>false</default>
-					<control type="toggle"></control>
 				</setting>
 				<setting help="" id="number_toggle" label="33048" type="boolean">
 					<level>0</level>

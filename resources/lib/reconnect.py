@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import unicode_literals
 
+import threading
 import time
 from urllib.parse import urlencode
 
@@ -8,53 +9,51 @@ import xbmc
 import xbmcgui
 from codequick import Script
 
+# Minimal auto-reconnect: no settings, no stall polling.
+# If playback ENDS/ERRORS on its own (expired __hdnea__ token, dead stream,
+# buffer failure), re-resolve a FRESH stream URL and restart playback.
+# A user-initiated stop (onPlayBackStopped: Stop button, channel switch)
+# never triggers a reconnect.
+MAX_ATTEMPTS = 3
+START_TIMEOUT = 35  # seconds to wait for playback to begin
+RESTART_TIMEOUT = 10  # seconds to wait for a restart to begin playing
+REFRESH_BACKOFF = 3  # seconds before retrying when resolving a fresh URL fails
+
 
 class PlayerWatcher(xbmc.Player):
-    """Watches the current playback session and signals when it ends/stalls."""
+    """Flags playback endings; distinguishes stream failure from user stop."""
 
     def __init__(self):
         xbmc.Player.__init__(self)
         self.stopped = False
-        self.want_retry = False
-        self.on_stop = None
+        self.failed = False
         self._restarting = False
 
-    def _handle_stop(self, event):
-        if self._restarting:
-            Script.log(
-                "WATCHDOG: %s ignored (self-restart in progress)" % event,
-                lvl=Script.DEBUG,
-            )
-            return
-        Script.log("WATCHDOG: %s" % event, lvl=Script.INFO)
-        self.stopped = True
-        if self.on_stop:
-            try:
-                self.on_stop()
-            except Exception:
-                pass
-
-    def _handle_failure(self, event):
-        if self._restarting:
-            Script.log(
-                "WATCHDOG: %s ignored (self-restart in progress)" % event,
-                lvl=Script.DEBUG,
-            )
-            return
-        Script.log("WATCHDOG: %s (stream failure) -> scheduling retry" % event, lvl=Script.WARNING)
-        self.want_retry = True
+    def _ignored(self):
+        # Events fired while we ourselves restart playback are not failures.
+        return self._restarting
 
     def onPlayBackStopped(self):
-        self._handle_stop("onPlayBackStopped")
+        if self._ignored():
+            return
+        Script.log("RECONNECT: playback stopped by user", lvl=Script.DEBUG)
+        self.stopped = True
 
     def onPlayBackEnded(self):
-        self._handle_failure("onPlayBackEnded")
+        if self._ignored():
+            return
+        Script.log("RECONNECT: playback ended (stream failure)", lvl=Script.WARNING)
+        self.failed = True
 
     def onPlayBackError(self):
-        self._handle_failure("onPlayBackError")
+        if self._ignored():
+            return
+        Script.log("RECONNECT: playback error (stream failure)", lvl=Script.WARNING)
+        self.failed = True
 
 
 def _make_listitem(info):
+    """Build a ListItem for restarting playback outside codequick."""
     item = xbmcgui.ListItem(path=info.get("url", ""))
     item.setProperty("IsPlayable", "true")
     item.setProperty("inputstream", "inputstream.adaptive")
@@ -80,94 +79,36 @@ def _make_listitem(info):
             item.setProperty("inputstream.adaptive.manifest_headers", enc)
         if info.get("isMpd") and info.get("license_key"):
             item.setProperty("inputstream.adaptive.license_type", "drm")
-            item.setProperty(
-                "inputstream.adaptive.license_key", info["license_key"]
-            )
+            item.setProperty("inputstream.adaptive.license_key", info["license_key"])
+    item.setContentLookup(False)
     return item
 
 
-def _reconnect(watch, refresh):
-    try:
-        info = refresh()
-    except Exception as e:
-        Script.log("WATCHDOG: refresh() raised: %s" % e, lvl=Script.ERROR)
-        return False
-    if not info or not info.get("url"):
-        Script.log("WATCHDOG: refresh returned no usable stream", lvl=Script.ERROR)
-        return False
-    try:
-        watch._restarting = True
-        item = _make_listitem(info)
-        Script.log(
-            "WATCHDOG: restarting playback: %s" % info.get("url"), lvl=Script.INFO
-        )
-        watch.play(info["url"], item)
-        time.sleep(2)
-        watch._restarting = False
-        return True
-    except Exception as e:
-        watch._restarting = False
-        Script.log("WATCHDOG: play error: %s" % e, lvl=Script.ERROR)
-        return False
+def watchdog(channel_id, refresh, max_attempts=MAX_ATTEMPTS):
+    """Monitor one playback session and reconnect it with a fresh URL.
 
+    `refresh()` must re-resolve the stream (returning a new info dict with a
+    freshly signed URL); replaying a cached URL would just 403, because Jio
+    media tokens live only ~2 minutes.
 
-def _retry(watch, channel_id, refresh, max_attempts, attempt, reason="failure"):
-    """Perform one reconnect attempt, respecting the maximum attempts limit."""
-    if attempt >= max_attempts:
-        Script.log(
-            "WATCHDOG: %s but max attempts (%d) reached; giving up on channel %s"
-            % (reason, max_attempts, channel_id),
-            lvl=Script.ERROR,
-        )
-        try:
-            xbmcgui.Dialog().notification(
-                "JioTV", "Stream failed and could not auto-recover"
-            )
-        except Exception:
-            pass
-        return False
-    Script.log(
-        "WATCHDOG: reconnect needed (%s) on channel %s. Attempt %d/%d"
-        % (reason, channel_id, attempt + 1, max_attempts),
-        lvl=Script.WARNING,
-    )
-    if _reconnect(watch, refresh):
-        Script.log(
-            "WATCHDOG: reconnect attempt %d SUCCESS channel %s"
-            % (attempt + 1, channel_id),
-            lvl=Script.WARNING,
-        )
-        return True
-    else:
-        Script.log(
-            "WATCHDOG: reconnect attempt %d FAILED channel %s"
-            % (attempt + 1, channel_id),
-            lvl=Script.ERROR,
-        )
-        return False
-
-
-def watchdog(channel_id, refresh, max_attempts=3, stall_window=8, enable=True):
-    """Background monitor for a playback session.
-
-    If the stream stalls (buffers forever without recovering), it re-resolves a
-    fresh URL via `refresh()` and restarts playback, up to `max_attempts` times.
-    Exits automatically when playback ends/stops or Kodi is shutting down.
+    Runs in its own (non-daemon) thread so it survives the plugin route
+    returning; exits on user stop, Kodi shutdown, or when attempts run out.
     """
-    if not enable:
-        Script.log(
-            "WATCHDOG: reconnect disabled by settings, not starting", lvl=Script.WARNING
-        )
-        return
-
     watch = PlayerWatcher()
     mon = xbmc.Monitor()
 
+    # Wait for the initial playback to start (or fail).
     start_wait = time.time()
-    while not watch.isPlaying() and not watch.stopped and not mon.abortRequested():
-        if time.time() - start_wait > 35:
+    while (
+        not watch.isPlaying()
+        and not watch.stopped
+        and not watch.failed
+        and not mon.abortRequested()
+    ):
+        if time.time() - start_wait > START_TIMEOUT:
             Script.log(
-                "WATCHDOG: playback never started within 35s; watchdog exiting",
+                "RECONNECT: playback never started within %ds; exiting"
+                % START_TIMEOUT,
                 lvl=Script.DEBUG,
             )
             return
@@ -177,87 +118,106 @@ def watchdog(channel_id, refresh, max_attempts=3, stall_window=8, enable=True):
         return
 
     Script.log(
-        "WATCHDOG: monitoring playback for channel %s (attempts=%d stall_window=%ss)"
-        % (channel_id, max_attempts, stall_window),
+        "RECONNECT: monitoring playback for channel %s (max %d attempts)"
+        % (channel_id, max_attempts),
         lvl=Script.INFO,
     )
 
-    never_started = 40
     attempt = 0
-    first_seen = time.time()
-    last_time = None
-    last_moved = None
-    armed = False
-
+    dead = False  # playback is down and must be re-resolved
     while not watch.stopped and not mon.abortRequested():
-        if not watch.isPlaying():
-            if watch.want_retry:
-                watch.want_retry = False
-                xbmc.sleep(500)
-                if _retry(watch, channel_id, refresh, max_attempts, attempt, reason="failure"):
-                    attempt += 1
-                    first_seen = time.time()
-                    last_time = None
-                    last_moved = None
-                    armed = False
-                else:
-                    return
+        if watch.isPlaying():
+            dead = False
+            watch.failed = False
             xbmc.sleep(500)
             continue
 
-        paused = False
+        if not dead and not watch.failed:
+            # Not playing yet, but no failure signalled either (e.g. the
+            # brief gap right after a restart) - keep waiting.
+            xbmc.sleep(500)
+            continue
+
+        # Playback died on its own -> reconnect with a FRESH stream URL.
+        dead = False
+        watch.failed = False
+        attempt += 1
+        if attempt > max_attempts:
+            Script.log(
+                "RECONNECT: giving up on channel %s after %d attempts"
+                % (channel_id, max_attempts),
+                lvl=Script.ERROR,
+            )
+            try:
+                xbmcgui.Dialog().notification(
+                    "JioTV", "Stream ended and could not reconnect"
+                )
+            except Exception:
+                pass
+            return
+
+        Script.log(
+            "RECONNECT: stream died on channel %s; reconnect attempt %d/%d"
+            % (channel_id, attempt, max_attempts),
+            lvl=Script.WARNING,
+        )
+
+        info = None
         try:
-            paused = xbmc.getCondVisibility("Player.Paused")
-        except Exception:
-            paused = False
+            info = refresh()
+        except Exception as e:
+            Script.log("RECONNECT: refresh() raised: %s" % e, lvl=Script.ERROR)
+        if not info or not info.get("url"):
+            Script.log(
+                "RECONNECT: could not resolve a fresh stream; retrying",
+                lvl=Script.ERROR,
+            )
+            xbmc.sleep(REFRESH_BACKOFF * 1000)
+            dead = True
+            continue
 
         try:
-            cur = float(watch.getTime())
-        except Exception:
-            cur = 0.0
+            watch._restarting = True
+            Script.log(
+                "RECONNECT: restarting playback: %s" % info.get("url"),
+                lvl=Script.INFO,
+            )
+            watch.play(info["url"], _make_listitem(info))
+        except Exception as e:
+            Script.log("RECONNECT: play() raised: %s" % e, lvl=Script.ERROR)
+            dead = True
+        finally:
+            # Give Kodi a moment to open the new stream before clearing the
+            # guard, then check whether it actually started.
+            waited = 0
+            while waited < RESTART_TIMEOUT * 2:
+                if watch.isPlaying() or watch.stopped or mon.abortRequested():
+                    break
+                xbmc.sleep(500)
+                waited += 1
+            watch._restarting = False
 
-        if paused:
-            last_moved = time.time()
-            xbmc.sleep(1000)
-            continue
-
-        if last_time is None:
-            last_time = cur
-            last_moved = time.time()
-            if cur > 0:
-                armed = True
-            xbmc.sleep(1000)
-            continue
-
-        if cur > last_time:
-            last_time = cur
-            last_moved = time.time()
-            if not armed and cur > 0:
-                armed = True
-            xbmc.sleep(1000)
-            continue
-
-        stalled = False
-        if armed:
-            if cur == last_time and (time.time() - last_moved) >= stall_window:
-                stalled = True
-        else:
-            if (time.time() - first_seen) >= never_started:
-                stalled = True
-
-        if stalled:
-            if not _retry(watch, channel_id, refresh, max_attempts, attempt, reason="stall"):
-                return
-            attempt += 1
-            first_seen = time.time()
-            last_time = None
-            last_moved = None
-            armed = False
-
-        xbmc.sleep(1000)
+        if mon.abortRequested() or watch.stopped:
+            return
+        if not watch.isPlaying():
+            # Restart did not take; count it and try again.
+            dead = True
 
     Script.log(
-        "WATCHDOG: stopping watchdog for channel %s (stopped=%s abort=%s)"
+        "RECONNECT: exiting for channel %s (stopped=%s abort=%s)"
         % (channel_id, watch.stopped, mon.abortRequested()),
         lvl=Script.DEBUG,
     )
+
+
+def start_watchdog(channel_id, refresh, max_attempts=MAX_ATTEMPTS):
+    """Spawn the reconnect watcher for the current playback session."""
+    thread = threading.Thread(
+        target=watchdog,
+        args=(channel_id, refresh),
+        kwargs={"max_attempts": max_attempts},
+        name="jiotv-reconnect",
+    )
+    # Non-daemon on purpose: Kodi keeps the plugin script alive while the
+    # watcher monitors playback (the watcher exits on stop/shutdown).
+    thread.start()

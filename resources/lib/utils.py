@@ -6,10 +6,8 @@ import os
 import urlquick
 from uuid import uuid4
 import base64
-import hashlib
 import time
 from functools import wraps
-from distutils.version import LooseVersion
 from codequick import Script
 from codequick.storage import PersistentDict
 from xbmc import executebuiltin
@@ -22,13 +20,29 @@ from collections import defaultdict
 import socket
 import json
 import requests
-import re
 import ssl
 import urllib.request
 
 ssl._create_default_https_context = ssl._create_unverified_context
 
-from resources.lib.constants import CHANNELS_SRC, DICTIONARY_URL, FEATURED_SRC
+from resources.lib.constants import FEATURED_SRC
+
+
+def version_tuple(version):
+    """Parse a dotted version string into a comparable tuple of integers.
+
+    Replacement for distutils.version.LooseVersion (distutils was removed in
+    Python 3.12, which newer Kodi builds ship).
+    """
+    parts = []
+    for token in str(version).split("."):
+        digits = ""
+        for char in token:
+            if not char.isdigit():
+                break
+            digits += char
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
 
 
 def get_local_ip():
@@ -208,7 +222,9 @@ def sendOTPV2(mobile):
 
 def logout():
     with PersistentDict("localdb") as db:
-        del db["headers"]
+        db.pop("headers", None)
+        db.pop("username", None)
+        db.pop("password", None)
     Script.notify("You've been logged out", "")
 
 
@@ -272,6 +288,7 @@ def getFeatured():
     except Exception as e:
         Script.log("getFeatured error: {}".format(e), lvl=Script.ERROR)
         Script.notify("Connection error ", "Retry after sometime")
+        return []
 
 
 def cleanLocalCache():
@@ -282,22 +299,6 @@ def cleanLocalCache():
     except KeyError:
         pass
     Script.notify("Cache", "Cleaned")
-
-
-def getChannelHeaders():
-    headers = getHeaders()
-    return {
-        "ssoToken": headers["ssotoken"],
-        "userId": headers["userid"],
-        "uniqueId": headers["uniqueid"],
-        "crmid": headers["crmid"],
-        "user-agent": "plaYtv/7.1.5 (Linux;Android 9) ExoPlayerLib/2.11.7",
-        "deviceid": headers["deviceId"],
-        "devicetype": "phone",
-        "os": "B2G",
-        "osversion": "2.5",
-        "versioncode": "353",
-    }
 
 
 def getSonyHeaders():
@@ -403,35 +404,6 @@ def zeeCookie(zee_channelid=None):
 
     cookie = "?" + m3u8_response.split("?", 1)[1] if "?" in m3u8_response else ""
     return cookie
-    
-        
-
-
-def getChannelHeadersWithHost():
-    return {
-        "deviceType": "phone",
-        "host": "tv.media.jio.com",
-        "os": "B2G",
-        "versioncode": "396",
-        "Conetent-Type": "application/json",
-    }
-
-
-def getTokenParams():
-    def magic(x):
-        return (
-            base64.b64encode(hashlib.md5(x.encode()).digest())
-            .decode()
-            .replace("=", "")
-            .replace("+", "-")
-            .replace("/", "_")
-            .replace("\r", "")
-            .replace("\n", "")
-        )
-
-    pxe = str(int(time.time() + (3600 * 9.2)))
-    jct = magic("cutibeau2ic9p-O_v1qIyd6E-rf8_gEOQ" + pxe)
-    return {"jct": jct, "pxe": pxe, "st": "9p-O_v1qIyd6E-rf8_gEOQ"}
 
 
 def check_addon(addonid, minVersion=False):
@@ -439,7 +411,7 @@ def check_addon(addonid, minVersion=False):
     try:
         curVersion = Script.get_info("version", addonid)
         # Script.notify("version" , curVersion)
-        if minVersion and LooseVersion(curVersion) < LooseVersion(minVersion):
+        if minVersion and version_tuple(curVersion) < version_tuple(minVersion):
             Script.log(
                 "{addon} {curVersion} doesn't setisfy required version {minVersion}.".format(
                     addon=addonid, curVersion=curVersion, minVersion=minVersion
@@ -489,6 +461,8 @@ def _install_addon(addonid):
 
 def quality_to_enum(quality_str, arr_len):
     """Converts quality into a numeric value. Max clips to fall within valid bounds."""
+    if arr_len < 1:
+        return 0
     mapping = {
         "Best": arr_len - 1,
         "High": max(arr_len - 2, arr_len - 3),
@@ -499,7 +473,7 @@ def quality_to_enum(quality_str, arr_len):
         "Lowest": 0,
     }
     if quality_str in mapping:
-        return min(mapping[quality_str], arr_len - 1)
+        return max(0, min(mapping[quality_str], arr_len - 1))
     return 0
 
 
@@ -620,7 +594,7 @@ def _setup(m3uPath, epgUrl):
 
     # newer PVR Simple uses instance settings that can't yet be set via python api
     # so do a workaround where we leverage the migration when no instance settings found
-    if LooseVersion(addon.getAddonInfo("version")) >= LooseVersion("20.8.0"):
+    if version_tuple(addon.getAddonInfo("version")) >= version_tuple("20.8.0"):
         xbmcvfs.delete(instance_filepath)
 
         for file in os.listdir(addon_path):

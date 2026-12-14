@@ -1,3 +1,16 @@
+[- 2.3.25 -]
+[added] minimal auto-reconnect: if playback ends with an error on its own (expired stream token ~2min TTL, dead stream, buffer failure), the stream is re-resolved with a FRESH signed URL and playback restarts automatically (max 3 attempts, no settings UI). User stops/channel switches never trigger a reconnect; resolves and restarts are logged as RECONNECT: in kodi.log.
+[- 2.3.24 -]
+[removed] monitoring/diagnostic options: "Auto-recover stalled streams", "Max reconnect attempts", "Stall detection delay", "Low quality test" and "Upload log for remote debugging" - the stall-recovery watchdog (reconnect.py) and the log uploader are removed entirely, so playback is never restarted behind your back
+[removed] dead settings "Use the Channel API 3.0" and "Enable host header" that were never read by the addon
+[fixed] EPG Source setting was ignored: playlist x-tvg-url, PVR setup and the EPG download now all use it (was reading a non-existent "epgurl" setting and a hardcoded url)
+[fixed] generated playlist contained duplicate entries for Zee channels 5023-5026
+[fixed] crashes on missing/None fields in featured, channel list and EPG data; getFeatured() now returns an empty list on error instead of None
+[fixed] logout() raised KeyError when already logged out
+[fixed] "Low" quality on a 2-variant playlist selected the best stream instead of the lowest (negative index)
+[fixed] EPG setup now reports failures instead of hanging on the progress dialog; network request has a 30s timeout
+[fixed] replaced distutils LooseVersion (removed in Python 3.12) with a local version parser
+[updated] consolidated duplicated Zee/Sony channel-id lists into single module-level constants; setMimeType now set before setResolvedUrl; removed dead code and unused imports
 [- 2.3.23 -]
 [improved] watchdog state is now always visible in a normal kodi.log: the "auto-recover disabled" message is logged at WARNING level (was DEBUG/invisible), so an on/off status can always be diagnosed.
 [- 2.3.22 -]

@@ -2,7 +2,6 @@
 import os
 from xbmcvfs import translatePath
 import xbmcaddon
-from codequick.script import Settings
 
 ADDON = xbmcaddon.Addon()
 ADDON_ID = 'plugin.video.jiotv'
@@ -33,8 +32,13 @@ EPG_PATH = os.path.join(translatePath(
 
 M3U_CHANNEL = "\n#EXTINF:0 tvg-id=\"{tvg_id}\" tvg-name=\"{channel_name}\" group-title=\"{group_title}\" tvg-chno=\"{tvg_chno}\" tvg-logo=\"{tvg_logo}\"{catchup},{channel_name}\n{play_url}"
 
-EPG_SRC = "https://raw.githubusercontent.com/testingweb624/jioEpg/refs/heads/main/epg.xml.gz"
-#EPG_SRC = ADDON.getSetting("epgsource")
+DEFAULT_EPG_SRC = "https://raw.githubusercontent.com/testingweb624/jioEpg/refs/heads/main/epg.xml.gz"
+
+
+def get_epg_src():
+    """EPG source url from the addon settings, falling back to the default."""
+    value = (ADDON.getSetting("epgsource") or "").strip()
+    return value if len(value) >= 5 else DEFAULT_EPG_SRC
 
 DICTIONARY_URL = "https://jiotvapi.cdn.jio.com/apis/v1.3/dictionary/dictionary?langId=6"
 

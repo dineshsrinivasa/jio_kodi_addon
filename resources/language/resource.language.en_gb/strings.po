@@ -37,10 +37,6 @@ msgctxt "#33004"
 msgid "Generate Playlist On Startup"
 msgstr ""
 
-msgctxt "#33005"
-msgid "Use the Channel API 3.0"
-msgstr ""
-
 msgctxt "#33006"
 msgid "Enable MPEG-DASH (MPD) stream if available (Experimental)"
 msgstr ""
@@ -211,28 +207,4 @@ msgstr ""
 
 msgctxt "#33048"
 msgid "Enable the channel numbering in addon's submenus"
-msgstr ""
-
-msgctxt "#33049"
-msgid "Enable host header"
-msgstr ""
-
-msgctxt "#33050"
-msgid "Auto-recover stalled streams"
-msgstr ""
-
-msgctxt "#33051"
-msgid "Max reconnect attempts"
-msgstr ""
-
-msgctxt "#33052"
-msgid "Stall detection delay (seconds)"
-msgstr ""
-
-msgctxt "#33053"
-msgid "Low quality test (force lowest bitrate)"
-msgstr ""
-
-msgctxt "#33054"
-msgid "Upload log for remote debugging"
 msgstr ""

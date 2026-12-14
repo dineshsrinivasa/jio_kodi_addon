@@ -22,7 +22,7 @@
             </assets>
         </extension>
     </addon>
-    <addon id="plugin.video.jiotv" name="JioTV" version="2.3.23" provider-name="Dinesh">
+    <addon id="plugin.video.jiotv" name="JioTV" version="2.3.25" provider-name="Dinesh">
         <requires>
             <import addon="xbmc.python" version="3.0.0" />
             <import addon="script.module.codequick" version="1.0.2" />
@@ -43,6 +43,30 @@
             <license>MIT</license>
             <source>https://github.com/dineshsrinivasa/jio_kodi_addon</source>
             <news>
+                [- 2.3.25 -]
+
+                [added] minimal auto-reconnect: if playback ends with an error on its own (expired stream token, dead stream, buffer failure), the stream is re-resolved with a FRESH signed URL and playback restarts automatically (max 3 attempts, no settings). Stopping playback or switching channels never triggers a reconnect.
+
+                [- 2.3.24 -]
+
+                [removed] monitoring/diagnostic options: "Auto-recover stalled streams", "Max reconnect attempts", "Stall detection delay", "Low quality test" and "Upload log for remote debugging" - the stall-recovery watchdog and the log uploader are removed entirely
+
+                [removed] dead settings "Use the Channel API 3.0" and "Enable host header" that were never read by the addon
+
+                [fixed] EPG Source setting was ignored: playlist, PVR setup and EPG download now all use it (was reading a non-existent "epgurl" setting)
+
+                [fixed] generated playlist contained duplicate entries for Zee channels 5023-5026
+
+                [fixed] crashes on missing/None fields in featured, channel list and EPG data; getFeatured() now returns an empty list on error
+
+                [fixed] logout() raised KeyError when already logged out; "Low" quality on a 2-variant playlist selected the best stream instead of the lowest
+
+                [fixed] EPG setup now reports failures instead of hanging on the progress dialog; network request has a timeout
+
+                [fixed] replaced distutils LooseVersion (removed in Python 3.12) with a local version parser
+
+                [updated] consolidated duplicated Zee/Sony channel-id lists into single module-level constants and removed dead code/imports
+
                 [- 2.3.23 -]
 
                 [improved] watchdog auto-recover status is now always visible in kodi.log (disabled message logged at WARNING instead of invisible DEBUG), so we can always tell if the watchdog is armed

@@ -1,3 +1,4 @@
 *.zip
 !repository.dineshrepo.zip
 !Zips/**/*.zip
+__pycache__/

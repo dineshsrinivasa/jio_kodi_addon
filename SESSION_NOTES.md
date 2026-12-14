@@ -217,3 +217,86 @@ buffered). My "restore json" change broke playback entirely (400). FIXED in v2.3
 - PENDING: user toggled setting ON + restart Kodi + reproduce stall + fresh Upload-Log capture. We
   expect to now see `WATCHDOG: watchdog thread started for channel X` then, on the 403->EOF,
   `WATCHDOG: onPlayBackEnded/Error (stream failure) -> scheduling retry` and reconnect attempts.
+
+## v2.3.24 - monitoring/diagnostic options removed + bug/refactor pass (this session)
+- User decision: REMOVE all monitoring/diagnostic options (the whole watchdog feature, not just its
+  settings) and do a deeper bug-fix/refactor pass.
+- Removed:
+  - `resources/lib/reconnect.py` (PlayerWatcher + `watchdog()` thread) and `_start_watchdog()` /
+    its call in `play()`. Playback is never restarted behind the user's back now.
+  - settings `reconnect`, `reconnect_attempts`, `reconnect_stall`, `lowq`, `uploadlog`
+    (strings #33050-#33054) and the `uploadlog` Script route.
+  - dead settings `channelsrc` (#33005) and `enablehost` (#33049) - never read anywhere.
+  - dead helpers `getChannelHeaders()`, `getChannelHeadersWithHost()`, `getTokenParams()`,
+    unused imports (`hashlib`, `re`, `json`, `threading`, `xbmcvfs`, `log`/`LOGINFO`, `EPG_SRC`)
+    and the commented-out donation-popup block in service.py.
+  - `t.setDaemon(True)` -> `Thread(..., daemon=True)` (service.py).
+- Bug fixes:
+  - `epg_setup` read a NON-EXISTENT setting `epgurl` -> always fell back to the hardcoded URL. Now
+    `constants.get_epg_src()` reads `epgsource` and is used by m3u `x-tvg-url`, `pvrsetup`
+    (`epgUrl`) and `_setup()` too, so the "EPG Source" setting finally works everywhere.
+  - m3ugen: Zee 5023-5026 were emitted TWICE (loop range skip was `5000..5022`). Now the loop
+    skips exactly the ids present in the hardcoded `zee_playlist` block (`ZEE_STREAMS` keys).
+  - `getFeatured()` returned `None` on error -> `for each in getFeatured()` TypeError; now `[]`.
+  - `logout()` did `del db["headers"]` -> KeyError when already logged out; now `db.pop(...)`.
+  - `Script.notify("Error", e)` passed an Exception object (needs str) - show_category + play.
+  - `quality_to_enum("Low", 2)` returned `-1` (negative index -> BEST stream); now clamped to
+    `[0, arr_len-1]`.
+  - None-safety across featured/EPG/channel-list parsing (`episodePoster`, `starCast`, `duration`,
+    `channel_order`, `showname`, missing `icon`/`title` in EPG programmes) - these used to raise
+    and blank out the whole listing.
+  - `m3ugen`/`show_listby`/`show_category` now tolerate a failed channel/dictionary fetch
+    (`or []` / `or {}`) instead of `enumerate(False)` / `.values()` on None.
+  - epg_setup: added timeout + `raise_for_status()`, try/except/finally so the progress dialog
+    can't hang, and error notification on failure.
+  - `resp.get("mpd","").get(...)` guarded (mpd may not be a dict); empty `result` from geturl now
+    fails fast with a clear log instead of an obscure AttributeError.
+  - `_resolve_stream`: `getSonyHeaders()` moved INSIDE the try (KeyError/TypeError used to escape),
+    dead `sonyheaders` reassignment removed, and the m3u8 fetch now keys off `ZEE_STREAMS`
+    (was `ZEE_RANGE`/`ZEE_IDS`) so it matches the `direct_headers` choice.
+  - `setMimeType`/`setContentLookup` now set BEFORE `setResolvedUrl` (direct mode).
+  - `show_category` filter uses `.get()` on GENRE_MAP/LANG_MAP instead of `[]` (KeyError).
+  - `is_genre_allowed(id, map)` param shadowing fixed.
+  - `utils.version_tuple()` replaces `distutils.version.LooseVersion` (distutils removed in
+    Py3.12, Kodi 22+ ships newer Python). Used by `check_addon()` and `_setup()`.
+- Refactor: single source of truth for channel-id gating in main.py - `SONY_IDS`, `ZEE_IDS`
+  (5000-5026), `ZEE_STREAMS` (id -> master url/host/zee id), `SONY_ALIAS` (154/471 -> 471),
+  `DIRECT_IDS`, `DIRECT_PLAY_IDS` (was an inline 26-entry `sony_channels` literal in `play()`).
+  The unused `ZEE_MAP` and the three inline zee dicts in `_resolve_stream` are gone.
+- Release 2.3.24: addon.xml + changelog.txt news; `Zips/plugin.video.jiotv-2.3.24.zip`
+  (16 forward-slash entries, 36893 bytes, no reconnect.py); both `addons.xml` bumped to 2.3.24
+  with a 2.3.24 news block; both `addons.xml.md5` recomputed (root file has a UTF-8 BOM + CRLF,
+  the repository.dineshrepo copy has no BOM + mixed endings - md5 must be over the EXACT bytes
+  served); removed the 2.3.23 zip. `repository.dineshrepo.zip` only bundles addon.xml+icon so it
+  did not need rebuilding.
+- NOT touched: `plugin.video.binge` (separate addon) still has its own Upload-log button; the
+  binge zips in `Zips/plugin.video.binge/` (1.0.13/1.0.14) vs addons.xml listing 1.0.13 is a
+  pre-existing mismatch left alone.
+
+## v2.3.25 - Minimal auto-reconnect (user request after 2.3.24 removed the watchdog)
+
+- User observed playback ending during buffering and asked for a retry/reconnect mechanism. Chose
+  "Minimal auto-reconnect" over restoring the full watchdog with settings.
+- Root cause context: Jio `__hdnea__` media tokens live ~120s (confirmed from kodi.log:
+  `st=...~exp=...` delta = 120). Any reuse of a resolved URL after that = HTTP 403. The old 2.3.23
+  watchdog caused a 403 storm by replaying stale URLs; the new one ALWAYS re-resolves via
+  `_resolve_stream()` (fresh signed URL) before restarting.
+- New `resources/lib/reconnect.py` (no settings, no stall polling):
+  - `PlayerWatcher(xbmc.Player)`: `onPlayBackEnded`/`onPlayBackError` -> failure flag;
+    `onPlayBackStopped` -> user stop, never reconnects. Events during self-restart are ignored.
+  - `watchdog()` in a NON-daemon thread (`start_watchdog()`): waits up to 35s for playback to
+    start (bails early if it fails), then on death re-resolves + `watch.play()` with a rebuilt
+    ListItem, max 3 attempts, 10s restart wait, 3s backoff on failed resolve, then a single
+    notification "Stream ended and could not reconnect" and quiet exit.
+  - All events logged with `RECONNECT:` prefix (WARNING for failures) so a normal kodi.log shows them.
+- `main.py play()`: calls `start_watchdog(channel_id, lambda: _resolve_stream(...))` right after the
+  first successful resolve, before both direct and codequick branches.
+- Release 2.3.25: addon.xml version+news, changelog.txt, `Zips/plugin.video.jiotv/plugin.video.jiotv-2.3.25.zip`
+  (17 forward-slash entries incl. reconnect.py, 39888 bytes, embedded version 2.3.25), both addons.xml
+  bumped with news block, both addons.xml.md5 recomputed over exact bytes and verified, old 2.3.24 zip deleted.
+- Deployed to `%APPDATA%\Kodi\addons\plugin.video.jiotv` (all changed files copied, ALL `__pycache__`
+  deleted so Kodi cannot load stale 2.3.23 bytecode). Kodi must be RESTARTED to pick it up.
+- Installed Kodi log findings (2.3.23 session, for reference): Widevine CDM missing (inputstreamhelper
+  installed it mid-session), `License type "drm" is not supported` + `chooser_resolution_secure_max`
+  "Resolution not valid" warnings from inputstream.adaptive (cosmetic, playback still works),
+  `Codec id 27 require extradata` after 403 on the AES key (consequence of expired token, not a codec bug).
