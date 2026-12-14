@@ -1,3 +1,7 @@
+[- 2.3.26 -]
+[fixed] reconnect now survives: restarted streams were dying within seconds because inputstream.adaptive downloads HLS AES-128 keys using the license_key headers, which the restart item was missing (key server replied HTTP 403 -> "Codec id 27 require extradata" -> playback ended). The restart item now mirrors the first play exactly.
+[fixed] only the newest playback session reconnects: PVR channel switches never fire onPlayBackStopped, so old watchers stacked up and raced each other over the player when a stream died
+[fixed] a healthy run of 10s+ resets the retry budget, so the normal ~2-minute stream-token expiry reconnects indefinitely instead of giving up after 3 renewals (3 consecutive quick failures still notify and stop)
 [- 2.3.25 -]
 [added] minimal auto-reconnect: if playback ends with an error on its own (expired stream token ~2min TTL, dead stream, buffer failure), the stream is re-resolved with a FRESH signed URL and playback restarts automatically (max 3 attempts, no settings UI). User stops/channel switches never trigger a reconnect; resolves and restarts are logged as RECONNECT: in kodi.log.
 [- 2.3.24 -]

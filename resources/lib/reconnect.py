@@ -4,6 +4,7 @@ from __future__ import unicode_literals
 import threading
 import time
 from urllib.parse import urlencode
+from uuid import uuid4
 
 import xbmc
 import xbmcgui
@@ -18,6 +19,14 @@ MAX_ATTEMPTS = 3
 START_TIMEOUT = 35  # seconds to wait for playback to begin
 RESTART_TIMEOUT = 10  # seconds to wait for a restart to begin playing
 REFRESH_BACKOFF = 3  # seconds before retrying when resolving a fresh URL fails
+MIN_RUN_SECONDS = 10  # healthy playback this long resets the failure budget
+
+# Cross-invocation marker: only the newest watcher may reconnect. PVR channel
+# zaps do NOT fire onPlayBackStopped (verified in kodi.log), so without this
+# every watcher ever spawned stays alive and they all race to restart the
+# player when a stream dies. Stored on the Home window so it survives plugin
+# route re-imports.
+TOKEN_PROP = "JioTV.reconnect.token"
 
 
 class PlayerWatcher(xbmc.Player):
@@ -77,25 +86,45 @@ def _make_listitem(info):
             enc = urlencode(info["headers"])
             item.setProperty("inputstream.adaptive.stream_headers", enc)
             item.setProperty("inputstream.adaptive.manifest_headers", enc)
-        if info.get("isMpd") and info.get("license_key"):
+        # license_key must be set even for plain HLS: inputstream.adaptive
+        # downloads AES-128 #EXT-X-KEY URIs using the license_key header
+        # block (HLSTree::OnDataArrived -> DownloadKey(license.reqHeaders)),
+        # and Jio's key server rejects the request without the session
+        # headers (HTTP 403 -> "Codec id 27 require extradata" -> playback
+        # dies seconds after a restart). The first play sets these;
+        # mirror it exactly.
+        if info.get("license_key"):
             item.setProperty("inputstream.adaptive.license_type", "drm")
             item.setProperty("inputstream.adaptive.license_key", info["license_key"])
     item.setContentLookup(False)
     return item
 
 
-def watchdog(channel_id, refresh, max_attempts=MAX_ATTEMPTS):
+def watchdog(channel_id, refresh, token, max_attempts=MAX_ATTEMPTS):
     """Monitor one playback session and reconnect it with a fresh URL.
 
     `refresh()` must re-resolve the stream (returning a new info dict with a
     freshly signed URL); replaying a cached URL would just 403, because Jio
     media tokens live only ~2 minutes.
 
+    `token` identifies this playback session: when a newer session takes
+    over (channel switch), the property no longer matches and this watcher
+    exits instead of fighting over the player.
+
     Runs in its own (non-daemon) thread so it survives the plugin route
     returning; exits on user stop, Kodi shutdown, or when attempts run out.
     """
     watch = PlayerWatcher()
     mon = xbmc.Monitor()
+    win = xbmcgui.Window(10000)
+
+    def superseded():
+        if token is None:
+            return False
+        try:
+            return win.getProperty(TOKEN_PROP) != token
+        except Exception:
+            return False
 
     # Wait for the initial playback to start (or fail).
     start_wait = time.time()
@@ -103,6 +132,7 @@ def watchdog(channel_id, refresh, max_attempts=MAX_ATTEMPTS):
         not watch.isPlaying()
         and not watch.stopped
         and not watch.failed
+        and not superseded()
         and not mon.abortRequested()
     ):
         if time.time() - start_wait > START_TIMEOUT:
@@ -114,7 +144,7 @@ def watchdog(channel_id, refresh, max_attempts=MAX_ATTEMPTS):
             return
         xbmc.sleep(500)
 
-    if watch.stopped or mon.abortRequested():
+    if watch.stopped or superseded() or mon.abortRequested():
         return
 
     Script.log(
@@ -125,8 +155,11 @@ def watchdog(channel_id, refresh, max_attempts=MAX_ATTEMPTS):
 
     attempt = 0
     dead = False  # playback is down and must be re-resolved
-    while not watch.stopped and not mon.abortRequested():
+    playing_since = None  # when the current healthy run started
+    while not watch.stopped and not mon.abortRequested() and not superseded():
         if watch.isPlaying():
+            if playing_since is None:
+                playing_since = time.time()
             dead = False
             watch.failed = False
             xbmc.sleep(500)
@@ -139,6 +172,13 @@ def watchdog(channel_id, refresh, max_attempts=MAX_ATTEMPTS):
             continue
 
         # Playback died on its own -> reconnect with a FRESH stream URL.
+        ran = (time.time() - playing_since) if playing_since else 0
+        playing_since = None
+        if ran >= MIN_RUN_SECONDS:
+            # Healthy run: the stream token simply expired (~2 min on Jio).
+            # That is expected, so it must not burn the retry budget -
+            # otherwise every channel dies after ~3 token renewals.
+            attempt = 0
         dead = False
         watch.failed = False
         attempt += 1
@@ -167,6 +207,8 @@ def watchdog(channel_id, refresh, max_attempts=MAX_ATTEMPTS):
             info = refresh()
         except Exception as e:
             Script.log("RECONNECT: refresh() raised: %s" % e, lvl=Script.ERROR)
+        if superseded() or watch.stopped or mon.abortRequested():
+            return
         if not info or not info.get("url"):
             Script.log(
                 "RECONNECT: could not resolve a fresh stream; retrying",
@@ -204,17 +246,24 @@ def watchdog(channel_id, refresh, max_attempts=MAX_ATTEMPTS):
             dead = True
 
     Script.log(
-        "RECONNECT: exiting for channel %s (stopped=%s abort=%s)"
-        % (channel_id, watch.stopped, mon.abortRequested()),
+        "RECONNECT: exiting for channel %s (stopped=%s abort=%s superseded=%s)"
+        % (channel_id, watch.stopped, mon.abortRequested(), superseded()),
         lvl=Script.DEBUG,
     )
 
 
 def start_watchdog(channel_id, refresh, max_attempts=MAX_ATTEMPTS):
     """Spawn the reconnect watcher for the current playback session."""
+    # Claim the reconnect token: any older watcher sees the mismatch and
+    # exits, so only one watcher ever restarts the player.
+    token = uuid4().hex
+    try:
+        xbmcgui.Window(10000).setProperty(TOKEN_PROP, token)
+    except Exception:
+        token = None  # no cross-session tracking; single-session mode
     thread = threading.Thread(
         target=watchdog,
-        args=(channel_id, refresh),
+        args=(channel_id, refresh, token),
         kwargs={"max_attempts": max_attempts},
         name="jiotv-reconnect",
     )

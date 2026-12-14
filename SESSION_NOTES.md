@@ -300,3 +300,33 @@ buffered). My "restore json" change broke playback entirely (400). FIXED in v2.3
   installed it mid-session), `License type "drm" is not supported` + `chooser_resolution_secure_max`
   "Resolution not valid" warnings from inputstream.adaptive (cosmetic, playback still works),
   `Codec id 27 require extradata` after 403 on the AES key (consequence of expired token, not a codec bug).
+
+## v2.3.26 - Fix the disconnect issue: reconnect died within seconds (root-caused from kodi.log + ISA source + live HTTP tests)
+
+- Symptom: 2.3.25 reconnect fired correctly ("stream died ... reconnect attempt N/3", fresh URLs with
+  fresh `__hdnea__` tokens) but every restarted playback died again ~3s later until attempts ran out.
+- Root cause #1 (primary): inputstream.adaptive downloads HLS AES-128 `#EXT-X-KEY` URIs using ONLY the
+  `license_key` property header block - `HLSTree::OnDataArrived -> DownloadKey(url,
+  drmCfgProp.license.reqHeaders, ...)` (verified in xbmc/inputstream.adaptive source). The FIRST play sets
+  `license_type`/`license_key` (codequick properties), but `_make_listitem()` only set them for MPD - so
+  restarts sent the key request with NO headers. Live HTTP tests against the real key URL
+  (`tv.media.jio.com/.../aes128.key-*.pkey`) proved: full `info["headers"]` -> 200, every subset/no
+  headers -> 403. Required fields: `channelid`, `srno`, `ssotoken`. 403 -> "Codec id 27 require extradata"
+  -> ISA torn down ~1s later -> onPlayBackEnded -> reconnect loop burns all 3 attempts in ~12s.
+  Fix: `_make_listitem()` now sets `license_type`+`license_key` for HLS too, mirroring first play exactly.
+- Root cause #2: PVR channel zaps never fire `onPlayBackStopped` (0 "stopped by user" lines despite 6
+  zaps in kodi.log), so watchers accumulated (4 alive at once) and ALL restarted the single Kodi player
+  within ~12ms of each other on death - fighting/cancelling each other and flipping channels.
+  Fix: `start_watchdog()` claims a unique token in a Home-window property (`JioTV.reconnect.token`);
+  older watchers detect the mismatch and exit, so only the newest session ever reconnects.
+- Fix #3 (semantics): the attempt budget now resets after any run of >=10s (MIN_RUN_SECONDS). Jio tokens
+  expire every ~120s, so token-expiry deaths are NORMAL and must not consume the budget - previously a
+  channel gave up after 3 token renewals (~6 min). 3 consecutive quick (<10s) failures still notify and stop.
+- Key-server findings (standalone test script, replicating _resolve_stream outside Kodi via the stored
+  `localdb` pickle; codequick stores `(value, timestamp)` tuples under `__codequick_storage_data__`):
+  media playlist has NO `__hdnea__` in URL (needs cookie header), master has token in URL, key server
+  needs `channelid`+`srno`+`ssotoken` but NOT cookie/authtoken/user-agent/jtoken.
+- Release 2.3.26: addon.xml + news, changelog.txt, both addons.xml + news blocks, both md5 recomputed and
+  verified, `Zips/plugin.video.jiotv/plugin.video.jiotv-2.3.26.zip` (17 forward-slash entries, 41408 bytes,
+  embedded version 2.3.26), 2.3.25 zip deleted. Deployed to %APPDATA%\Kodi\addons\plugin.video.jiotv
+  (pycache cleared). Commit pushed so GitHub Pages serves the matching version.

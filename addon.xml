@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.video.jiotv" name="JioTV" version="2.3.25" provider-name="Dinesh">
+<addon id="plugin.video.jiotv" name="JioTV" version="2.3.26" provider-name="Dinesh">
     <requires>
         <import addon="xbmc.python" version="3.0.0" />
         <import addon="script.module.codequick" version="1.0.2" />
@@ -24,6 +24,10 @@
         <email>dineshsrinivasa@users.noreply.github.com</email>
         <source>https://github.com/dineshsrinivasa/jio_kodi_addon</source>
         <news>
+	     [- 2.3.26 -]
+             [fixed] reconnect now survives: restarted streams were dying within seconds because inputstream.adaptive downloads HLS AES-128 keys using the license_key headers, which the restart item was missing (key server replied 403 -> "Codec id 27 require extradata"). The restart item now mirrors the first play exactly.
+             [fixed] only the newest playback session reconnects: PVR channel switches never fire onPlayBackStopped, so old watchers stacked up and raced each other when a stream died.
+             [fixed] a healthy run (10s+) resets the retry budget, so the normal ~2-minute stream-token expiry reconnects indefinitely instead of giving up after 3 renewals.
 	     [- 2.3.25 -]
              [added] minimal auto-reconnect: if playback ends with an error on its own (expired stream token, dead stream, buffer failure), the stream is re-resolved with a FRESH signed URL and playback restarts automatically (max 3 attempts, no settings). Stopping playback or switching channels never triggers a reconnect.
 	     [- 2.3.24 -]
