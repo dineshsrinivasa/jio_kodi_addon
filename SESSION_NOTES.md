@@ -330,3 +330,15 @@ buffered). My "restore json" change broke playback entirely (400). FIXED in v2.3
   verified, `Zips/plugin.video.jiotv/plugin.video.jiotv-2.3.26.zip` (17 forward-slash entries, 41408 bytes,
   embedded version 2.3.26), 2.3.25 zip deleted. Deployed to %APPDATA%\Kodi\addons\plugin.video.jiotv
   (pycache cleared). Commit pushed so GitHub Pages serves the matching version.
+
+### v2.3.26 addendum - addons.xml.md5 was never matching the served bytes
+
+- Discovered while verifying 2.3.26 on GitHub Pages: the live addons.xml content hashed to
+  3765751c... but the live addons.xml.md5 file said 0759dd... - checksum INVALID, so Kodi repository
+  updates would be rejected. Cause: `core.autocrlf=true` - git stores/serves LF, but md5 had always been
+  computed over the CRLF working copy (this affected ALL prior releases, including the original author's).
+- Fix: md5 files now computed over CRLF->LF-normalized bytes (= exact git blob = exact served bytes).
+  Verified live: content md5 == addons.xml.md5 file == local file (3765751c52b11db5997b6f5b7166b79f).
+- RULE for future releases: never hash the working-copy bytes directly with Get-FileHash when
+  autocrlf is on; normalize CRLF->LF first (keep the UTF-8 BOM - root addons.xml has one,
+  repository.dineshrepo/addons.xml does not).
